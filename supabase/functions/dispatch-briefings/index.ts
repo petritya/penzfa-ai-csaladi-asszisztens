@@ -115,6 +115,7 @@ async function sendOneSignalPush(
       app_id: appId,
       include_aliases: { external_id: [userId] },
       target_channel: 'push',
+      ttl: 7200, // Késve felébredő eszközön ne jelenjen meg napokkal később.
       priority: 10, // Magas prioritás a lezárt Android / Chrome készülékekhez
       headings: { en: title },
       contents: { en: message },
