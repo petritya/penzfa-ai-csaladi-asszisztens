@@ -2314,6 +2314,80 @@ Deno.serve(async (req) => {
       })
     }
 
+    // Teszt push csak a hitelesített saját fiókra, legfeljebb 90 másodpercenként.
+    // Az API elfogadása NEM jelenti azt, hogy az eszköz megkapta.
+    if (body?.action === 'push_test') {
+      const appId = Deno.env.get('ONESIGNAL_APP_ID')
+      const restApiKey = Deno.env.get('ONESIGNAL_REST_API_KEY')
+      if (!appId || !restApiKey) return json({ status: 'error', code: 'not_configured' }, 503)
+
+      const since = new Date(Date.now() - 90_000).toISOString()
+      const { data: recent } = await db.from('activity_log')
+        .select('id')
+        .eq('family_id', familyId)
+        .eq('actor_user_id', user.id)
+        .eq('action', 'push_self_test')
+        .gte('created_at', since)
+        .limit(1)
+      if (recent?.length) {
+        return json({ status: 'rate_limited', code: 'wait_90_seconds' }, 429)
+      }
+
+      let response: Response
+      let provider: any
+      try {
+        response = await fetch('https://api.onesignal.com/notifications', {
+          method: 'POST',
+          headers: {
+            Authorization: `Key ${restApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            app_id: appId,
+            include_aliases: { external_id: [user.id] },
+            target_channel: 'push',
+            priority: 10,
+            ttl: 300,
+            idempotency_key: crypto.randomUUID(),
+            headings: { en: requestLocale === 'da-DK' ? 'Pénzfa – testnotifikation' : 'Pénzfa – tesztértesítés' },
+            contents: { en: requestLocale === 'da-DK'
+              ? 'Testbesked. Hvis du ser den på telefonen, fungerer levering i øjeblikket.'
+              : 'Tesztüzenet. Ha megjelent a telefonodon, most működik a kézbesítés.' },
+          }),
+          signal: AbortSignal.timeout(10000),
+        })
+        provider = await response.json().catch(() => ({}))
+      } catch {
+        return json({ status: 'error', code: 'provider_unavailable' }, 502)
+      }
+
+      const accepted = response.ok && Boolean(provider?.id)
+      const errorText = JSON.stringify(provider?.errors ?? provider?.error ?? '')
+      const missingSubscription = !accepted && (
+        errorText.includes('invalid_aliases')
+        || errorText.includes('not subscribed')
+        || (response.ok && !provider?.id)
+      )
+      const result = accepted ? 'accepted' : missingSubscription ? 'no_subscription' : 'error'
+
+      await db.from('activity_log').insert({
+        family_id: familyId,
+        actor_user_id: user.id,
+        action: 'push_self_test',
+        details: {
+          result,
+          provider_http: response.status,
+          notification_id: accepted ? provider.id : null,
+        },
+      })
+
+      return json({
+        status: result,
+        code: result,
+        ...(accepted ? { notification_id: provider.id } : {}),
+      }, accepted ? 200 : missingSubscription ? 409 : 502)
+    }
+
     if (body?.action === 'localize_display_text') {
       const values: unknown = body?.texts
       if (!Array.isArray(values) || values.length > 12
