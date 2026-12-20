@@ -417,6 +417,8 @@ export default function App() {
   const [pushAppId, setPushAppId] = useState<string | null>(null)
   const [pushBusy, setPushBusy] = useState(false)
   const [pushError, setPushError] = useState<string | null>(null)
+  const [pushTestBusy, setPushTestBusy] = useState(false)
+  const [pushTestFeedback, setPushTestFeedback] = useState<{ ok: boolean; message: string } | null>(null)
   const [showPushGuide, setShowPushGuide] = useState(false)
   const [pushGuideSeen, setPushGuideSeen] = useState(
     () => window.localStorage.getItem('penzfa-push-guide-seen-v1') === 'yes',
@@ -1687,6 +1689,7 @@ export default function App() {
 
     setPushBusy(true)
     setPushError(null)
+    setPushTestFeedback(null)
 
     try {
       const oneSignal = await getOneSignalClient(pushAppId)
@@ -1722,6 +1725,67 @@ export default function App() {
       setPushError(error instanceof Error ? error.message : 'Az értesítések bekapcsolása nem sikerült.')
     } finally {
       setPushBusy(false)
+    }
+  }
+
+  // A szerver kizárólag a bejelentkezett felhasználó fiókjának küldhet
+  // tesztet. Az elfogadás nem jelenti azt, hogy az eszköz megjelenítette.
+  async function handleTestPush() {
+    if (!supabase || !session || pushTestBusy) return
+    setPushTestBusy(true)
+    setPushTestFeedback(null)
+
+    try {
+      const { data, error } = await supabase.functions.invoke('core', {
+        body: { action: 'push_test' },
+      })
+      let result = data
+      if (error && !result) {
+        const response = (error as { context?: unknown }).context
+        if (response instanceof Response) {
+          result = await response.clone().json().catch(() => null)
+        }
+      }
+
+      if (result?.status === 'accepted') {
+        setPushTestFeedback({
+          ok: true,
+          message: appLocale === 'da-DK'
+            ? 'OneSignal har accepteret testbeskeden. Kontroller, om den vises på telefonen. Levering er endnu ikke bekræftet.'
+            : 'A OneSignal átvette a tesztüzenetet. Nézd meg, valóban megjelent-e a telefonon. A kézbesítés még nincs igazolva.',
+        })
+      } else if (result?.status === 'no_subscription') {
+        setPushStatus('ready')
+        setPushTestFeedback({
+          ok: false,
+          message: appLocale === 'da-DK'
+            ? 'Ingen aktiv push-tilmelding knyttet til din konto. Tryk på »Aktivér notifikationer igen«, og test derefter.'
+            : 'A OneSignal nem talál aktív értesítési feliratkozást a fiókodhoz. Nyomd meg az „Értesítések újrapróbálása” gombot, majd tesztelj újra.',
+        })
+      } else if (result?.status === 'rate_limited') {
+        setPushTestFeedback({
+          ok: false,
+          message: appLocale === 'da-DK'
+            ? 'Vent 90 sekunder mellem testbeskeder.'
+            : 'Két tesztértesítés között legalább 90 másodpercet várj.',
+        })
+      } else {
+        setPushTestFeedback({
+          ok: false,
+          message: appLocale === 'da-DK'
+            ? 'Testbeskeden blev ikke accepteret. Prøv senere.'
+            : 'A tesztüzenet küldése nem sikerült. Próbáld meg később.',
+        })
+      }
+    } catch {
+      setPushTestFeedback({
+        ok: false,
+        message: appLocale === 'da-DK'
+          ? 'Forbindelsesfejl under testen.'
+          : 'Kapcsolati hiba történt a teszt során.',
+      })
+    } finally {
+      setPushTestBusy(false)
     }
   }
 
@@ -4936,15 +5000,19 @@ export default function App() {
                 <div>
                   <strong>{t('notifications')}</strong>
                   {pushStatus === 'loading' && <small>{tr("Ellenőrzés…")}</small>}
-                  {pushStatus === 'enabled' && <small className="push-enabled">{t('enabled')}</small>}
+                  {pushStatus === 'enabled' && (
+                    <small className="push-enabled">{appLocale === 'da-DK'
+                      ? 'Tilladelsen er aktiv på denne enhed (levering ikke bekræftet).'
+                      : 'Az értesítési engedély aktív ezen az eszközön (a kézbesítés nincs igazolva).'}</small>
+                  )}
                   {pushStatus === 'blocked' && <small>{tr("Az értesítések le vannak tiltva a böngésző/PWA beállításaiban.")}</small>}
                   {pushStatus === 'unsupported' && <small>{tr("Ez a böngésző vagy eszköz nem támogatja a webes push értesítéseket.")}</small>}
                   {pushStatus === 'error' && <small>{pushError ?? tr("A push szolgáltatás nem érhető el.")}</small>}
                   {pushStatus === 'ready' && (
                     <small>
-                      {typeof Notification !== 'undefined' && Notification.permission === 'granted'
+                      {pushError ?? (typeof Notification !== 'undefined' && Notification.permission === 'granted'
                         ? tr("Az értesítések engedélyezettek, de ezen az eszközön még nem működik a pushküldés.")
-                        : tr("Kapcsold be, hogy ezen az eszközön megérkezzenek a családi értesítések.")}
+                        : tr("Kapcsold be, hogy ezen az eszközön megérkezzenek a családi értesítések."))}
                     </small>
                   )}
                 </div>
@@ -4960,6 +5028,20 @@ export default function App() {
                       ? tr("Értesítések újrapróbálása")
                       : tr("Értesítések bekapcsolása")}
                   </button>
+                )}
+                {(pushStatus === 'enabled' || pushStatus === 'ready') && (
+                  <button className="secondary-button" type="button"
+                    disabled={pushTestBusy || pushBusy}
+                    onClick={() => void handleTestPush()}>
+                    {pushTestBusy
+                      ? (appLocale === 'da-DK' ? 'Sender test…' : 'Teszt küldése…')
+                      : (appLocale === 'da-DK' ? 'Send testnotifikation' : 'Tesztértesítés küldése')}
+                  </button>
+                )}
+                {pushTestFeedback && (
+                  <p className={pushTestFeedback.ok ? 'notice success' : 'notice error'}>
+                    {pushTestFeedback.message}
+                  </p>
                 )}
                 <button className="secondary-button" type="button"
                   onClick={() => setShowPushGuide((current) => !current)}>
