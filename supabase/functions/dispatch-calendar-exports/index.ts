@@ -47,6 +47,30 @@ async function deterministicId(userId: string, itemId: string): Promise<string> 
   return 'a' + Array.from(digest).map((v) => v.toString(16).padStart(2, '0')).join('')
 }
 
+// Csak a Google Naptár helyi/telefonos értesítése: soha nem kérünk emailt.
+// A naptári "popup" az esemény kezdetéhez képest egész percekben adható meg.
+// Egész napos eseményeknél az API éjfélhez viszonyít, ezért ott nem adunk
+// automatikusan éjszakai riasztást.
+async function calendarPopupReminders(
+  db: any,
+  userId: string,
+  itemId: string,
+  start: { date?: string; dateTime?: string },
+): Promise<{ useDefault: false; overrides?: { method: 'popup'; minutes: number }[] }> {
+  if (!start.dateTime) return { useDefault: false }
+  const { data: reminder } = await db.from('reminders')
+    .select('first_reminder_at, enabled')
+    .eq('user_id', userId).eq('item_id', itemId).maybeSingle()
+  const at = reminder?.enabled && reminder.first_reminder_at
+    ? Date.parse(reminder.first_reminder_at) : NaN
+  const offset = (Date.parse(start.dateTime) - at) / 60000
+  // 0..40320 perc a Google API támogatott tartománya.
+  // Nem reprezentálható időpontnál a kezdéskor jelzünk.
+  const minutes = Number.isFinite(offset) && offset >= 0 && offset <= 40320
+    ? Math.round(offset) : 0
+  return { useDefault: false, overrides: [{ method: 'popup', minutes }] }
+}
+
 function nextDate(date: string): string {
   const [y, m, d] = date.split('-').map(Number)
   return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10)
@@ -183,7 +207,7 @@ Deno.serve(async (req: Request) => {
       if (reservation?.code === '23505') return 'skipped'
       if (reservation) return 'failed'
 
-      const created = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+      const created = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=none', {
         method: 'POST',
         headers: {
           Authorization: 'Bearer ' + tokenBody.access_token,
@@ -195,7 +219,7 @@ Deno.serve(async (req: Request) => {
           description: row.event_notes ?? '',
           ...eventWindow,
           visibility: 'private',
-          reminders: { useDefault: false },
+          reminders: await calendarPopupReminders(db, row.user_id, row.item_id, eventWindow.start),
           extendedProperties: { private: { penzfa_item_id: row.item_id } },
         }),
         signal: AbortSignal.timeout(10000),
