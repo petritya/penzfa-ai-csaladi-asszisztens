@@ -74,6 +74,30 @@ async function deterministicCalendarId(userId: string, itemId: string): Promise<
   return 'a' + Array.from(digest).map((byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
+// Csak a Google Naptár helyi/telefonos értesítése: soha nem kérünk emailt.
+// A naptári "popup" az esemény kezdetéhez képest egész percekben adható meg.
+// Egész napos eseményeknél az API éjfélhez viszonyít, ezért ott nem adunk
+// automatikusan éjszakai riasztást.
+async function calendarPopupReminders(
+  db: any,
+  userId: string,
+  itemId: string,
+  start: { date?: string; dateTime?: string },
+): Promise<{ useDefault: false; overrides?: { method: 'popup'; minutes: number }[] }> {
+  if (!start.dateTime) return { useDefault: false }
+  const { data: reminder } = await db.from('reminders')
+    .select('first_reminder_at, enabled')
+    .eq('user_id', userId).eq('item_id', itemId).maybeSingle()
+  const at = reminder?.enabled && reminder.first_reminder_at
+    ? Date.parse(reminder.first_reminder_at) : NaN
+  const offset = (Date.parse(start.dateTime) - at) / 60000
+  // 0..40320 perc a Google API támogatott tartománya.
+  // Nem reprezentálható időpontnál a kezdéskor jelzünk.
+  const minutes = Number.isFinite(offset) && offset >= 0 && offset <= 40320
+    ? Math.round(offset) : 0
+  return { useDefault: false, overrides: [{ method: 'popup', minutes }] }
+}
+
 function nextCalendarDate(date: string): string {
   const [year, month, day] = date.split('-').map(Number)
   return new Date(Date.UTC(year, month - 1, day + 1)).toISOString().slice(0, 10)
@@ -885,11 +909,11 @@ Deno.serve(async (request: Request) => {
         description: item.notes ?? '',
         ...window,
         visibility: 'private',
-        reminders: { useDefault: false },
+        reminders: await calendarPopupReminders(db, userId, item.id, window.start),
         extendedProperties: { private: { penzfa_item_id: item.id } },
       }
 
-      const inserted = await fetch(url, {
+      const inserted = await fetch(url + '?sendUpdates=none', {
         method: 'POST',
         headers: {
           Authorization: 'Bearer ' + refreshed.access_token,
